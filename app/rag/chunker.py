@@ -44,11 +44,10 @@ class Chunk:
 #   - gpt-4, gpt-4o, gpt-3.5-turbo
 # If you ever switch model families, update this encoding string too.
 
-_tokenizer = tiktoken.get_encoding("cl100k_base")
-
 
 def count_tokens(text: str) -> int:
     """Return the exact number of tokens in a string."""
+    _tokenizer = tiktoken.get_encoding("cl100k_base")
     return len(_tokenizer.encode(text))
 
 

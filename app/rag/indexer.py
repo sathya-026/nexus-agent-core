@@ -27,7 +27,8 @@ from app.config import settings
 from app.common.file_helper import extract_text
 from app.rag.chunker import chunk_text
 from app.rag.embedder import embed_chunks
-from app.storage.s3 import download_file
+from app.storage.vercel import download_file
+from vercel import blob
 
 
 from app.agent.query_router import invalidate_route_cache
@@ -65,7 +66,7 @@ async def run_indexing_pipeline(
         # ── Stage 2: Download from S3 ────────────────────────────────────
         logger.info("Downloading from S3: key=%s", s3_key)
         try:
-            file_bytes = await download_file(s3_key)
+            file_bytes = await download_file(s3_key, access="private")
         except (BotoCoreError, ClientError) as e:
             raise RuntimeError(f"S3 download failed: {e}") from e
 

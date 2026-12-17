@@ -30,6 +30,10 @@ class Setting(BaseSettings):
     aws_secret_access_key: str = ""
     s3_bucket_name: str = "nexus-documents"
 
+    # Vercel Blob
+    blob_store_id: str
+    blob_read_write_token: str
+
     # RAG tuning
     chunk_size: int = 400  # tokens
     chunk_overlap: int = 80  # tokens

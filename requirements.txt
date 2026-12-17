@@ -16,12 +16,12 @@ cryptography==48.0.0
 pyjwt==2.13.0
 
 # AI
-openai==2.38.0
+openai==2.45.0
 tiktoken==0.7.0        # Token counting (same tokenizer OpenAI uses)
 
 # Embedding
 sentence-transformers==5.5.1
-google-genai==2.9.0
+google-genai==2.20.0
 
 # ollama==0.6.2
 
@@ -43,3 +43,6 @@ pydantic-settings==2.2.1
 python-multipart==0.0.9
 python-dotenv==1.0.1
 tenacity==8.3.0        # Retry logic for LLM + S3 calls
+
+# Vercel
+vercel==0.13.5

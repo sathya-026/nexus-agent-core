@@ -20,7 +20,7 @@ from __future__ import annotations
 from app.ai.embeddings.factory import get_embedding_provider
 from app.rag.chunker import Chunk
 
-_provider = get_embedding_provider("openai")
+_provider = get_embedding_provider("gemini")
 
 
 async def embed_chunks(chunks: list[Chunk]) -> list[list[float]]:
