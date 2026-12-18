@@ -31,7 +31,7 @@ from app.ai.embeddings.base import EmbeddingProvider
 from app.config import settings
 
 MODEL = "gemini-embedding-001"
-DIMENSIONS = 768
+DIMENSIONS = 1536
 
 
 class GeminiEmbeddingProvider(EmbeddingProvider):

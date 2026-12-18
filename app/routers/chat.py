@@ -21,15 +21,17 @@ Event shapes:
     {"type": "error",  "message": "..."}      — planner failed, widget shows fallback
 """
 
+import asyncio
 import json
 import logging
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from pypdf.generic import ContentStream
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from typing import AsyncGenerator
 
 from app.core.redis import get_redis
 from app.core.security.widget_session import SessionDep
@@ -62,42 +64,29 @@ class ChatRequest(BaseModel):
 # SSE helpers
 # ---------------------------------------------------------------------------
 
-
-async def _sse_stream(generator: ContentStream, conversation_id: str):
-    """
-    Wrap the planner's token generator in SSE format.
-
-    SSE wire format:
-        data: <json>\n\n
-
-    Each event is a JSON object — consistent parsing for the widget
-    regardless of event type.
-
-    Error handling:
-        If the generator raises mid-stream, we emit an error event and
-        close cleanly. The widget has already received partial content
-        at this point — the error event signals it to stop expecting more.
-    """
+async def _sse_stream(
+    generator: AsyncGenerator[tuple[str, str | None], None], conversation_id: str
+):
     try:
-        start_event = {"type": "start", "conversationId": conversation_id}
-        yield f"data: {json.dumps(start_event)}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'conversationId': conversation_id})}\n\n"
 
-        async for token in generator:
-            payload = json.dumps({"type": "token", "content": token})
-            yield f"data: {payload}\n\n"
+        async for event_type, payload in generator:
+            if event_type == "token":
+                yield f"data: {json.dumps({'type': 'token', 'content': payload})}\n\n"
+            elif event_type == "done":
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            elif event_type == "error":
+                yield f"data: {json.dumps({'type': 'error', 'message': 'The agent encountered an error. Please try again.'})}\n\n"
 
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-    except Exception as exc:
-        logger.exception("Planner stream failed mid-response: %s", exc)
-        error_payload = json.dumps(
-            {
-                "type": "error",
-                "message": "The agent encountered an error. Please try again.",
-            }
+    except (GeneratorExit, asyncio.CancelledError):
+        logger.info(
+            "Client disconnected mid-stream for conversation %s; planner task continues in background",
+            conversation_id,
         )
-        yield f"data: {error_payload}\n\n"
-
+        raise
+    except Exception as exc:
+        logger.exception("SSE wrapper failed: %s", exc)
+        yield f"data: {json.dumps({'type': 'error', 'message': 'The agent encountered an error. Please try again.'})}\n\n"
 
 # ---------------------------------------------------------------------------
 # Route
@@ -106,6 +95,7 @@ async def _sse_stream(generator: ContentStream, conversation_id: str):
 
 @router.post("", status_code=status.HTTP_200_OK)
 async def chat(
+    request: Request,
     session: SessionDep,
     body: ChatRequest,
     db: AsyncSession = Depends(get_db),
@@ -124,9 +114,11 @@ async def chat(
 
     conversation_id = await get_or_create_conversation(db=db, agent_id=body.agent_id, session_id=body.session_id)
 
+    checkpointer = request.app.state.checkpointer
+
     generator = planner.stream(
-        db=db,
         redis=redis,
+        checkpointer=checkpointer,  # plug in your p1-2 accessor
         agent_id=body.agent_id,
         org_id=session.org_id,
         conversation_id=conversation_id,

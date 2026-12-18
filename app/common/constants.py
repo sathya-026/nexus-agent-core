@@ -1,5 +1,7 @@
 from enum import Enum
 
+MAX_ITERATIONS = 5
+
 class AnalyticEvent(str, Enum):
     SEMANTIC_ROUTING = "SEMANTIC ROUTING"
     RAG_HIT = "RAG HIT"

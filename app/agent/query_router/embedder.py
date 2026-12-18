@@ -50,7 +50,7 @@ from app.ai.embeddings.factory import get_embedding_provider
 logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL_NAME   = "gemini-embedding-001"
-EMBEDDING_DIMENSIONS   = 768
+EMBEDDING_DIMENSIONS   = 1536
 CACHE_VERSION          = f"v1:{EMBEDDING_MODEL_NAME}:{EMBEDDING_DIMENSIONS}"
 
 _provider = get_embedding_provider("gemini")
@@ -88,14 +88,16 @@ def cosine_similarities(
 ) -> np.ndarray:
     mat = np.array(matrix)
     vec = np.array(query)
+
+    if mat.ndim == 0 or mat.size == 0:
+        # If the matrix is empty, return an empty array with 0 similarity
+        return np.array([0.0])
     
     # ── DEFENSIVE CHECK 1: Ensure the matrix has exactly 2 dimensions ──
     if mat.ndim == 1:
         # If it accidentally flattened into a 1D array, restore its row dimension
         mat = np.expand_dims(mat, axis=0)
-    elif mat.ndim == 0 or mat.size == 0:
-        # If the matrix is empty, return an empty array with 0 similarity
-        return np.array([0.0])
+    
 
     # ── DEFENSIVE CHECK 2: Ensure the query vector is exactly 1D ──
     if vec.ndim == 0:

@@ -16,10 +16,10 @@ serialize/deserialize Python lists ↔ Postgres vector columns.
 """
 
 import logging
-from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from sqlalchemy.engine.url import URL
+from psycopg_pool import AsyncConnectionPool
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -60,6 +60,25 @@ _ASYNC_SESSIONMAKER = async_sessionmaker(_ASYNC_ENGINE, expire_on_commit=False)
 def register_vector_event(dbapi_connection, connection_record):
     dbapi_connection.run_async(register_vector)
 
+# ── LangGraph / psycopg Pool ──────────────────────────────────────────────────
+
+def get_psycopg_conninfo(url_or_str: str | URL) -> str:
+    """Strip +asyncpg driver prefix so psycopg can parse the URL."""
+    url = make_url(str(url_or_str))
+    return url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+_CHECKPOINTER_POOL: AsyncConnectionPool | None = None
+
+def get_checkpointer_pool() -> AsyncConnectionPool:
+    global _CHECKPOINTER_POOL
+    if _CHECKPOINTER_POOL is None:
+        _CHECKPOINTER_POOL = AsyncConnectionPool(
+            conninfo=get_psycopg_conninfo(settings.database_url),
+            max_size=10,
+            kwargs={"autocommit": True},
+            open=False,
+        )
+    return _CHECKPOINTER_POOL
 
 # ── Dependency ────────────────────────────────────────────────────────────────
 #

@@ -5,10 +5,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.database import check_db_connection, _ASYNC_ENGINE
+from app.database import check_db_connection, _ASYNC_ENGINE, get_checkpointer_pool
 from app.routers import indexing, chat
 
-# from app.agent.query_router import warmup_model
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from app.core.redis import create_redis_client
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
@@ -23,9 +23,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup
+async def lifespan(app: FastAPI):    
     print("🚀 Nexus agent-core starting...")
+
+    pool = get_checkpointer_pool()
+    await pool.open()
+
+    checkpointer = AsyncPostgresSaver(pool)
+    await checkpointer.setup()
+
+    app.state.checkpointer = checkpointer
     db_ok = await check_db_connection()
     if not db_ok:
         raise RuntimeError("Cannot connect to Postgres — check DATABASE_URL")
@@ -34,14 +41,13 @@ async def lifespan(app: FastAPI):
         f"🤖 Using models: embed={settings.embedding_model}, chat={settings.chat_model}"
     )
     print(logging.getLevelName(logger.getEffectiveLevel()))
-    # Redis
+
     app.state.redis = create_redis_client(settings.redis_url)
     logger.info("Redis client created.")
 
-    # MiniLM — warm up at startup, not on first request
-    # warmup_model()
     yield
     # Shutdown
+    await pool.close()
     await _ASYNC_ENGINE.dispose()
     await app.state.redis.aclose()
     logger.info("disposed database engine and closed connections...")
@@ -64,7 +70,9 @@ app = FastAPI(
 # CORS — only NestJS and the widget need to reach this service
 
 allowed_origins = [settings.nestjs_url, settings.frontend_url]
-allowed_origins.extend([origin.strip() for origin in settings.cors_allowed_origins if origin.strip()])
+allowed_origins.extend(
+    [origin.strip() for origin in settings.cors_allowed_origins if origin.strip()]
+)
 
 app.add_middleware(
     CORSMiddleware,

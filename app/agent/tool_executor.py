@@ -157,8 +157,9 @@ async def execute(tool, arguments: dict) -> ToolResult:
     """
     try:
         headers = _decrypt_headers(tool.headers_encrypted)
-    except RuntimeError as exc:
-        return ToolResult(output={"error": str(exc)}, status="failed")
+    except Exception as exc:
+        logger.exception("Header decryption failed for tool '%s'", tool.name)
+        return ToolResult(output={"error": "Tool configuration error."}, status="failed")
 
     headers.setdefault("Content-Type", "application/json")
 

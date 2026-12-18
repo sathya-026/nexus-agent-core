@@ -41,7 +41,6 @@ async def index_document(
     req: IndexRequest,
     background_tasks: BackgroundTasks,
     x_internal_secret: str = Header(...),
-    db: AsyncSession = Depends(get_db),
     redis: Redis = Depends(get_redis),
 ):
     _verify_internal(x_internal_secret)
