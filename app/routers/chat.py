@@ -1,38 +1,24 @@
-# app/routers/chat.py
 """
-Internal chat endpoint — called only by NestJS, never by the widget directly.
+Chat endpoint — called directly by the widget (NestJS is not in this path).
 
-Auth: X-Internal-Secret header (same pattern as the indexing router).
-      All widget-facing auth (API key, domain check, conversation management)
-      is handled upstream by NestJS before this endpoint is reached.
-
-Request body carries pre-resolved context:
-    agent_id        — validated and org-scoped by NestJS
-    org_id          — resolved from the widget's X-Api-Key by NestJS
-    conversation_id — created or fetched by NestJS
-    message         — raw user text, validated (non-empty, max length) by NestJS
-
-Response: text/event-stream (SSE).
-Each event is a JSON object so the widget has a single parsing path.
-
-Event shapes:
-    {"type": "token",  "content": "Hello"}   — one per streamed token
-    {"type": "done"}                          — stream complete, widget stops reading
-    {"type": "error",  "message": "..."}      — planner failed, widget shows fallback
+Auth: widget session JWT (SessionDep). body.agent_id and body.session_id must
+      match the session; private agents also require a session email.
+      org_id comes from the session. The conversation is created or fetched here.
 """
 
 import asyncio
 import json
 import logging
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
+from app.core.observability import bind, get_request_id
 from app.core.redis import get_redis
 from app.core.security.widget_session import SessionDep
 from app.database import get_db
@@ -65,7 +51,7 @@ class ChatRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 async def _sse_stream(
-    generator: AsyncGenerator[tuple[str, str | None], None], conversation_id: str
+    generator: AsyncGenerator[tuple[str, Any], None], conversation_id: str
 ):
     try:
         yield f"data: {json.dumps({'type': 'start', 'conversationId': conversation_id})}\n\n"
@@ -76,8 +62,7 @@ async def _sse_stream(
             elif event_type == "done":
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
             elif event_type == "error":
-                yield f"data: {json.dumps({'type': 'error', 'message': 'The agent encountered an error. Please try again.'})}\n\n"
-
+                yield f"data: {json.dumps({'type': 'error', 'code': payload.code, 'message': payload.message, 'retryable': payload.retryable, 'requestId': get_request_id()})}\n\n"
     except (GeneratorExit, asyncio.CancelledError):
         logger.info(
             "Client disconnected mid-stream for conversation %s; planner task continues in background",
@@ -86,7 +71,7 @@ async def _sse_stream(
         raise
     except Exception as exc:
         logger.exception("SSE wrapper failed: %s", exc)
-        yield f"data: {json.dumps({'type': 'error', 'message': 'The agent encountered an error. Please try again.'})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'message': 'The agent encountered an error. Please try again.', 'requestId': get_request_id()})}\n\n"
 
 # ---------------------------------------------------------------------------
 # Route
@@ -113,6 +98,8 @@ async def chat(
         raise HTTPException(status_code=403, detail="Session mismatch")    
 
     conversation_id = await get_or_create_conversation(db=db, agent_id=body.agent_id, session_id=body.session_id)
+
+    bind(agent_id=body.agent_id, org_id=session.org_id, conversation_id=conversation_id)
 
     checkpointer = request.app.state.checkpointer
 

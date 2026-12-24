@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import base64
 
 from app.config import settings
+from app.core.observability import safe_stack
 
 logger = logging.getLogger(__name__)
 
@@ -122,14 +123,12 @@ def _decrypt_headers(stored: dict[str, Any]) -> dict[str, Any]:
                 "Decryption succeeded but payload is not valid UTF-8 JSON"
             ) from exc
 
-    except InvalidTag as exc:
-        logger.warning("AES-GCM authentication failed")
+    except InvalidTag as exc:        
         raise DecryptionError(
             "Failed to decrypt payload: authentication failed"
         ) from exc
 
-    except Exception as exc:
-        logger.exception("Decryption failed")
+    except Exception as exc:        
         raise DecryptionError(
             f"Failed to decrypt payload: {exc}"
         ) from exc# ---------------------------------------------------------------------------
@@ -208,10 +207,8 @@ async def execute(tool, arguments: dict) -> ToolResult:
 
             else:
                 logger.warning(
-                    "Tool '%s' returned HTTP %d: %s",
-                    tool.name,
-                    response.status_code,
-                    response.text[:200],
+                    "tool returned non-2xx",
+                    extra={"tool": tool.name, "status_code": response.status_code},
                 )
                 return ToolResult(
                     output={
@@ -222,14 +219,17 @@ async def execute(tool, arguments: dict) -> ToolResult:
                 )
 
     except httpx.TimeoutException:
-        logger.warning("Tool '%s' timed out after %ds", tool.name, TOOL_TIMEOUT_SECONDS)
+        logger.warning("tool timed out", extra={"tool": tool.name, "timeout_s": TOOL_TIMEOUT_SECONDS})
         return ToolResult(
             output={"error": f"Tool did not respond within {TOOL_TIMEOUT_SECONDS}s."},
             status="timeout",
         )
 
     except Exception as exc:
-        logger.exception("Unexpected error executing tool '%s': %s", tool.name, exc)
+        logger.error(
+            "tool call failed unexpectedly",
+            extra={"tool": tool.name, "error_type": type(exc).__name__, "stack": safe_stack(exc)},
+        )
         return ToolResult(
             output={"error": "An unexpected error occurred while calling the tool."},
             status="failed",

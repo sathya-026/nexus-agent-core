@@ -43,6 +43,8 @@ import logging
 
 from app.agent.query_router.types import Route, RouteResult
 
+from app.core.observability import event_add
+
 logger = logging.getLogger(__name__)
 
 
@@ -194,6 +196,10 @@ async def llm_route_fallback(
                 {"role": "user",   "content": prompt},
             ],
         )
+        event_add("route_llm_calls")
+        
+        if response.usage:
+            event_add("route_llm_tokens", response.usage.total_tokens)
     except Exception as exc:
         logger.exception("LLM fallback API call failed: %s", exc)
         return RouteResult(route=Route.NONE)

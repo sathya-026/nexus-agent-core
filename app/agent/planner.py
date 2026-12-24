@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessageChunk, HumanMessage, ToolMessage
 
 from app.database import _ASYNC_SESSIONMAKER as async_sessionmaker
 from app.agent.context import TenantContext
+from app.agent.errors import classify
 from app.agent.graph import build_chat_graph
 from app.agent.memory import update_conversation_intent
 from app.ai.llm import get_provider
@@ -20,16 +21,25 @@ from app.db.tool_call import save_tool_call
 from app.db.conversations import update_conversation_stats
 from app.db.analytics import log_event
 from app.common.constants import AnalyticEvent, MAX_ITERATIONS
+from app.core.observability import event_fail, event_append, event_set, event_setdefault, wide_event
 
 logger = logging.getLogger(__name__)
 
-
 async def _run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user_message, queue):
+    """Detached task body. Owns this turn's wide event: it is created here, inside
+    the task, so it is independent of the HTTP request that spawned it (the task
+    keeps running after a client disconnect)."""
+    async with wide_event("chat_turn"):
+        await _observed_run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user_message, queue)
+
+async def _observed_run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user_message, queue):
     async with async_sessionmaker() as db:
         try:
             agent = await load_agent(db, agent_id, org_id)
             tool_rows = await load_tools(db, agent_id)
             tools = build_tools(tool_rows) + [search_knowledge_base, list_capabilities]
+
+            event_set(provider=agent.llm_provider, model=agent.llm_model, tools_available=len(tools))
 
             llm = get_provider(agent.llm_provider, agent.llm_model)
             model = llm.bind_tools(tools)
@@ -58,6 +68,7 @@ async def _run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user
                     if node == "agent" and isinstance(message, AIMessageChunk):
                         if message.text:
                             turn_content.append(message.text)
+                            event_setdefault(ttft_ms=int((time.monotonic() - start_ms) * 1000))
                             await queue.put(("token", message.text))
                         if message.usage_metadata:
                             usage = message.usage_metadata
@@ -67,6 +78,7 @@ async def _run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user
 
                     elif node == "tools" and isinstance(message, ToolMessage):
                         run: ToolRun = message.artifact
+                        event_append("tool_calls", {"name": message.name, "status": run.status, "ms": run.latency_ms})
                         tool_msg_id = await save_message(db, conversation_id, role="tool", content=None)
                         await save_tool_call(
                             db, message_id=tool_msg_id, tool_id=run.tool_id,
@@ -81,27 +93,27 @@ async def _run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user
                                 conversation_id=conversation_id,
                             )
             except GraphRecursionError:
-                hit_limit = True
-                logger.warning(
-                    "Recursion limit (%d) hit for conversation %s",
-                    config["recursion_limit"], conversation_id,
-                )
+                event_set(outcome="recursion_limit")
+                # logger.warning(
+                #     "Recursion limit (%d) hit for conversation %s",
+                #     config["recursion_limit"], conversation_id,
+                # )
                 await log_event(
                 db, org_id, agent_id, AnalyticEvent.TOOL_ITERATION_LIMIT,
                 {"recursion_limit": config["recursion_limit"]},
                 conversation_id=conversation_id,
             )
-            fallback = (
-                "I wasn't able to finish this within my step limit — I may have been "
-                "going back and forth between tools too long. Could you try rephrasing "
-                "or narrowing the request?"
-                if not turn_content else
-                "\n\n_(stopped early — reached my step limit before finishing)_"
-            )
-            turn_content.append(fallback)
-            await queue.put(("token", fallback))
+                fallback = (
+                    "I wasn't able to finish this within my step limit — I may have been "
+                    "going back and forth between tools too long. Could you try rephrasing "
+                    "or narrowing the request?"
+                    if not turn_content else
+                    "\n\n_(stopped early — reached my step limit before finishing)_"
+                )
+                turn_content.append(fallback)
+                await queue.put(("token", fallback))
 
-
+            event_set(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens)
             await save_message(
                 db, conversation_id, role="assistant",
                 content="".join(turn_content) or None,
@@ -111,13 +123,28 @@ async def _run_turn(redis, checkpointer, agent_id, org_id, conversation_id, user
             await update_conversation_stats(db, conversation_id, tokens_delta=total_tokens)
 
             final_state = await graph.aget_state(config)
-            await update_conversation_intent(redis, conversation_id, final_state.values["messages"])
+            # await update_conversation_intent(redis, conversation_id, final_state.values["messages"])
 
             await queue.put(("done", None))
 
         except Exception as exc:
-            logger.exception("Turn failed for conversation %s: %s", conversation_id, exc)
-            await queue.put(("error", str(exc)))
+            event_fail(exc)
+            failure = classify(exc)
+            event_set(
+                failure_kind=failure.kind, provider_status=failure.status,
+                provider_code=failure.provider_code, retryable=failure.retryable,
+            )
+            if failure.kind == "unknown":
+                logger.exception("Turn failed for conversation %s: %s", conversation_id, exc)
+            elif failure.operator_action:
+                # quota / bad key / bad model: someone on our side has to act. One line,
+                # no traceback (the chat_turn event has provider, model and request_id).
+                logger.error("LLM failure needs attention", extra={
+                    "failure_kind": failure.kind, "provider_status": failure.status,
+                    "provider_code": failure.provider_code,
+                })
+            # transient failures (rate limit, overloaded) only appear on the chat_turn event
+            await queue.put(("error", failure))
         finally:
             await queue.put((None, None))  # sentinel — always sent, success or failure
 

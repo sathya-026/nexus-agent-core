@@ -5,6 +5,8 @@ from langchain_core.messages import BaseMessage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,7 +45,7 @@ async def save_message(
         await db.commit()
         return row.id
     except Exception as e:
-        logger.exception(f"Error during inserting message {str(e)}")
+        db_error("save_message", e)
         await db.rollback()
 
 async def update_message(
@@ -76,5 +78,5 @@ async def update_message(
         await db.commit()
         return row.id
     except Exception as e:
-        logger.exception(f"Error during updating message {str(e)}")
+        db_error("update_message", e)
         await db.rollback()

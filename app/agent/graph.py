@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,8 @@ from app.agent.query_router.types import RouteResult
 from app.ai.prompts import build_system_prompt
 from app.common.constants import AnalyticEvent
 from app.db.analytics import log_event
+
+from app.core.observability import event_add, event_set
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,8 @@ async def route_node(state: ChatState, runtime: Runtime[TenantContext]) -> dict[
     user_message = state["messages"][-1].content
     conversation_context = _recent_context(state["messages"][:-1])
 
+    t0 = time.monotonic()
+
     result = await semantic_router(
         db=ctx.db,
         redis=ctx.redis,
@@ -57,6 +62,8 @@ async def route_node(state: ChatState, runtime: Runtime[TenantContext]) -> dict[
         user_message=user_message,
         conversation_context=conversation_context,
     )
+
+    event_set(route=result.route.value, route_ms=int((time.monotonic() - t0) * 1000))
 
     await log_event(
         ctx.db, ctx.org_id, ctx.agent_id, AnalyticEvent.SEMANTIC_ROUTING,
@@ -75,6 +82,12 @@ async def agent_node(state: ChatState, runtime: Runtime[TenantContext]) -> dict[
     # rag_context="" — RAG is a tool call now, nothing to pre-inject.
     system = SystemMessage(content=build_system_prompt(ctx.agent.system_prompt, rag_context=""))
     response = await ctx.model.ainvoke([system, *state["messages"]])
+    t0 = time.monotonic()
+    try:
+        response = await ctx.model.ainvoke([system, *state["messages"]])
+    finally:
+        event_add("llm_calls")
+        event_add("llm_ms", int((time.monotonic() - t0) * 1000))
     return {"messages": [response]}
 
 
@@ -85,12 +98,13 @@ def build_chat_graph(tools: list[BaseTool], checkpointer: AsyncPostgresSaver):
     Postgres pool are the only things actually shared across calls."""
     graph = StateGraph(ChatState, context_schema=TenantContext)
 
-    graph.add_node("route", route_node)
+    # graph.add_node("route", route_node)
     graph.add_node("agent", agent_node)
     graph.add_node("tools", ToolNode(tools))
 
-    graph.add_edge(START, "route")
-    graph.add_edge("route", "agent")
+    # graph.add_edge(START, "route")
+    # graph.add_edge("route", "agent")
+    graph.add_edge(START, "agent")
     graph.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: END})
     graph.add_edge("tools", "agent")
 

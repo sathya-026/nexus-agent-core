@@ -4,6 +4,8 @@ import logging
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,5 +37,5 @@ async def save_tool_call(
         await db.commit()
         return result.fetchone().id
     except Exception as e:
-        logger.exception(f"Error during saving tool call {str(e)}")
+        db_error("save_tool_call", e)
         await db.rollback()

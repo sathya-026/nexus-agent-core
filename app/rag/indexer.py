@@ -16,6 +16,9 @@ Failure handling:
 
 import logging
 
+from app.core.observability import bind, event_fail, event_set, event_stage, wide_event
+from app.database import _ASYNC_SESSIONMAKER
+
 from app.common.constants import AnalyticEvent
 from app.db.analytics import log_event
 from app.db.documents import insert_chunks, set_status
@@ -39,6 +42,25 @@ logger = logging.getLogger(__name__)
 # ── Main pipeline ─────────────────────────────────────────────────────────────
 
 async def run_indexing_pipeline(
+    redis: Redis,
+    document_id: str,
+    agent_id: str,
+    org_id: str,
+    s3_key: str,
+    file_type: str,
+) -> None:
+    """BackgroundTask entry point: own DB session, own wide event.
+
+    The task inherits the request's request_id, so these logs still correlate
+    with the NestJS call that triggered it.
+    """
+    bind(document_id=document_id, agent_id=agent_id, org_id=org_id)
+    async with wide_event("index_document"):
+        event_set(file_type=file_type)
+        async with _ASYNC_SESSIONMAKER() as db:
+            await _index_document(db, redis, document_id, agent_id, org_id, s3_key, file_type)
+
+async def _index_document(
     db: AsyncSession,
     redis: Redis,
     document_id: str,
@@ -58,39 +80,37 @@ async def run_indexing_pipeline(
         file_type:   MIME type (e.g. "application/pdf").
     """
     
-    try:
-        # ── Stage 1: Mark as indexing ────────────────────────────────────
-        logger.info("Starting indexing: document_id=%s", document_id)
+    try:        
+        event_stage("mark_indexing")
         await set_status(db, document_id, "indexing")
 
-        # ── Stage 2: Download from S3 ────────────────────────────────────
-        logger.info("Downloading from S3: key=%s", s3_key)
         try:
+            event_stage("download")
             file_bytes = await download_file(s3_key, access="private")
         except (BotoCoreError, ClientError) as e:
             raise RuntimeError(f"S3 download failed: {e}") from e
 
-        # ── Stage 3: Extract text ────────────────────────────────────────
-        logger.info("Extracting text from %s", file_type)
         try:
+            event_set(file_bytes=len(file_bytes))
+            event_stage("extract")
             raw_text = extract_text(file_bytes, file_type)
+            event_set(chars=len(raw_text))
         except ValueError as e:
             raise RuntimeError(f"Text extraction failed: {e}") from e
 
         if not raw_text.strip():
             raise RuntimeError("Document produced no extractable text")
 
-        logger.info("Extracted %d characters", len(raw_text))
+        # logger.info("Extracted %d characters", len(raw_text))
 
-        # ── Stage 4: Chunk ───────────────────────────────────────────────
+        event_stage("chunk")
         chunks = chunk_text(raw_text)
-        logger.info("Produced %d chunks", len(chunks))
+        event_set(chunks=len(chunks))
 
         if not chunks:
             raise RuntimeError("Chunker produced no chunks from document text")
-
-        # ── Stage 5: Embed ───────────────────────────────────────────────
-        logger.info("Embedding %d chunks...", len(chunks))
+        
+        event_stage("embed")
         embeddings = await embed_chunks(chunks)
 
         if len(embeddings) != len(chunks):
@@ -98,14 +118,12 @@ async def run_indexing_pipeline(
                 f"Embedding count mismatch: {len(embeddings)} vectors for {len(chunks)} chunks"
             )
 
-        # ── Stage 6: Insert into Postgres ────────────────────────────────
-        logger.info("Inserting chunks into document_chunks...")
+        event_stage("insert")
         await insert_chunks(db, document_id, agent_id, chunks, embeddings)
 
-        # ── Stage 7: Mark as indexed ─────────────────────────────────────
+        event_stage("finalize")
         await set_status(db, document_id, "indexed", chunk_count=len(chunks))
-        logger.info("Indexing complete: %d chunks stored", len(chunks))
-
+        # logger.info("Indexing complete: %d chunks stored", len(chunks))        
         # ── Stage 8: Invalidate semantic router cache ───────────────────
         # So the new document is considered in routing decisions immediately.
         await invalidate_route_cache(redis, agent_id)
@@ -117,8 +135,7 @@ async def run_indexing_pipeline(
         })
 
     except Exception as e:
-        # Mark document as failed so the dashboard shows an error state
-        logger.error("Indexing failed for document %s: %s", document_id, e, exc_info=True)
+        event_fail(e)
         try:
             await set_status(db, document_id, "failed")
             await log_event(db, org_id, agent_id, AnalyticEvent.DOCUMENT_INDEXING_FAILED, {

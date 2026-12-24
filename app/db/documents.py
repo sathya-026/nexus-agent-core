@@ -6,6 +6,8 @@ from app.rag.chunker import Chunk
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -17,7 +19,8 @@ async def fetch_indexed_documents(db: AsyncSession, agent_id: str) -> list[Any]:
         )
         return result.fetchall()
     except Exception as e:
-        logger.exception(f"Error during indexed documents fetch: {str(e)}")
+        db_error("fetch_indexed_documents", e)
+        raise
 
 async def insert_chunks(
     db: AsyncSession,
@@ -77,8 +80,9 @@ async def insert_chunks(
         await db.execute(text(sql), params)
         await db.commit()
     except Exception as e:
-        logger.exception(f"Error during saving doc chunks {str(e)}")
+        db_error("insert_chunks", e)
         await db.rollback()
+        raise
 
 
 async def set_status(
@@ -96,5 +100,5 @@ async def set_status(
         )
         await db.commit()
     except Exception as e:
-        logger.exception(f"Error during updating doc indexing status {str(e)}")
+        db_error("set_status", e)
         await db.rollback()

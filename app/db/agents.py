@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
+
 logger = logging.getLogger(__name__)
 
 @dataclass
@@ -37,6 +39,9 @@ async def load_agent(db: AsyncSession, agent_id: str, org_id: str) -> _AgentRow:
             llm_provider=row.llm_provider,
             llm_model=row.llm_model,
         )
+    except ValueError:
+        raise
     except Exception as e:
-        logger.exception(f"Error during loading agent {str(e)}")
+        db_error("load_agent", e)
         await db.rollback()
+        raise

@@ -22,9 +22,8 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
 from app.rag.embedder import embed_query
-
-import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -80,15 +79,17 @@ async def retrieve(
     embedding_str = "[" + ",".join(str(float(v)) for v in query_vector) + "]"
     
     # Debug: Check if any chunks exist for this agent
-    count_result = await db.execute(
-        text("SELECT COUNT(*) as cnt FROM document_chunks WHERE agent_id = :agent_id"),
-        {"agent_id": agent_id}
-    )
-    total_chunks = count_result.scalar() or 0
-    logger.debug(
-        "Total chunks indexed for agent %s: %d",
-        agent_id, total_chunks
-    )
+    total_chunks = -1
+    if logger.isEnabledFor(logging.DEBUG):
+        count_result = await db.execute(
+            text("SELECT COUNT(*) as cnt FROM document_chunks WHERE agent_id = :agent_id"),
+            {"agent_id": agent_id}
+        )
+        total_chunks = count_result.scalar() or 0
+        logger.debug(
+            "Total chunks indexed for agent %s: %d",
+            agent_id, total_chunks
+        )
     
     rows = []
     try:
@@ -117,7 +118,7 @@ async def retrieve(
         rows = result.fetchall()
         await db.commit()
     except Exception as e:
-        logger.error(f"RAG query failed: {e}")
+        db_error("rag_search", e)
         rows = []
         await db.rollback()
 

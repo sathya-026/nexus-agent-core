@@ -11,20 +11,22 @@ from app.routers import indexing, chat
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from app.core.redis import create_redis_client
 
+from app.core.observability import RequestContextMiddleware, setup_logging
+
+setup_logging()  # LOG_LEVEL env, defaults to INFO
+logger = logging.getLogger(__name__)
+
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 #
 # Code before `yield` runs at startup, code after runs at shutdown.
 # This is where you'd warm up connection pools, load models into memory, etc.
 
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+
 logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):    
-    print("🚀 Nexus agent-core starting...")
+    logger.info("🚀 Nexus agent-core starting...")
 
     pool = get_checkpointer_pool()
     await pool.open()
@@ -36,11 +38,11 @@ async def lifespan(app: FastAPI):
     db_ok = await check_db_connection()
     if not db_ok:
         raise RuntimeError("Cannot connect to Postgres — check DATABASE_URL")
-    print("✅ Database connected")
-    print(
-        f"🤖 Using models: embed={settings.embedding_model}, chat={settings.chat_model}"
+    logger.info("✅ Database connected")
+    logger.info(
+        "models configured",
+        extra={"embed_model": settings.embedding_model, "chat_model": settings.chat_model},
     )
-    print(logging.getLevelName(logger.getEffectiveLevel()))
 
     app.state.redis = create_redis_client(settings.redis_url)
     logger.info("Redis client created.")
@@ -51,7 +53,7 @@ async def lifespan(app: FastAPI):
     await _ASYNC_ENGINE.dispose()
     await app.state.redis.aclose()
     logger.info("disposed database engine and closed connections...")
-    print("👋 Nexus agent-core shutting down")
+    logger.info("agent-core shutting down")
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -74,6 +76,7 @@ allowed_origins.extend(
     [origin.strip() for origin in settings.cors_allowed_origins if origin.strip()]
 )
 
+app.add_middleware(RequestContextMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,

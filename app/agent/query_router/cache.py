@@ -238,4 +238,4 @@ async def invalidate_route_cache(redis, agent_id: str) -> None:
     automatically via get_or_build_route_cache().
     """
     await route_cache.delete(redis, agent_id)
-    logger.info("Route cache invalidated for agent %s.", agent_id)
+    logger.debug("Route cache invalidated for agent %s.", agent_id)

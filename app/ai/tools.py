@@ -1,4 +1,5 @@
-# app/ai/tools.py — add these imports and two tools
+import time
+from app.core.observability import event_add, event_set
 
 from langchain_core.tools import tool
 from langgraph.runtime import get_runtime
@@ -27,8 +28,11 @@ async def search_knowledge_base(query: str) -> tuple[str, ToolRun]:
     on what they're actually asking, using conversation context if needed."""
     ctx = get_runtime(TenantContext).context
 
+    t0 = time.monotonic()
     chunks = await retrieve(ctx.db, agent_id=ctx.agent_id, query=query)
     hit = bool(chunks)
+    event_add("rag_searches")
+    event_set(rag_hit=hit, rag_chunks=len(chunks))
 
     if not hit:
         await log_event(
@@ -44,7 +48,7 @@ async def search_knowledge_base(query: str) -> tuple[str, ToolRun]:
         input={"query": query},
         output={"hit": hit, "chunks_returned": len(chunks)},
         status="success",
-        latency_ms=0,
+        latency_ms=int((time.monotonic() - t0) * 1000),
     )
     return content, run
 
@@ -54,6 +58,8 @@ async def list_capabilities() -> tuple[str, ToolRun]:
     """Describe what you can do — list your available tools and knowledge
     base documents. Call this when the user asks what you can help with,
     what tools or documents you have, or similar capability questions."""
+
+    t0 = time.monotonic()
     ctx = get_runtime(TenantContext).context
     cached = await get_or_build_route_cache(ctx.db, ctx.redis, ctx.agent_id)
 
@@ -71,6 +77,6 @@ async def list_capabilities() -> tuple[str, ToolRun]:
         input={},
         output={"tool_count": len(cached["tool_names"]), "doc_count": len(cached["doc_names"])},
         status="success",
-        latency_ms=0,
+        latency_ms=int((time.monotonic() - t0) * 1000),
     )
     return content, run

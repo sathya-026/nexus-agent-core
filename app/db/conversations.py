@@ -5,6 +5,8 @@ from typing import Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -47,7 +49,7 @@ async def get_or_create_conversation(
         return str(result.fetchone().id)
 
     except Exception as e:
-        logger.exception(f"Error during saving conversation {str(e)}")
+        db_error("get_or_create_conversation", e)
         await db.rollback()
 
 
@@ -74,6 +76,6 @@ async def update_conversation_stats(
         )
         await db.commit()
     except Exception as e:
-        logger.exception(f"Error during updating  conversation {str(e)}")
+        db_error("update_conversation_stats", e)
         await db.rollback()
 

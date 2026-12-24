@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import db_error
+
 logger = logging.getLogger(__name__)
 
 @dataclass
@@ -42,6 +44,7 @@ async def load_tools(db: AsyncSession, agent_id: str) -> list[_ToolRow]:
             for row in result.fetchall()
         ]
     except Exception as e:
-        logger.exception(f"Error during loading tools {str(e)}")
+        db_error("load_tools", e)
         await db.rollback()
+        raise
 
