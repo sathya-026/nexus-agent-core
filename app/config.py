@@ -1,6 +1,8 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
+from pydantic import AliasChoices, Field
+
 class Setting(BaseSettings):
     # App
     port: int = 8000
@@ -43,9 +45,18 @@ class Setting(BaseSettings):
     nestjs_url: str = "http://localhost:3001"
     internal_secret: str = "temporary"
 
-    tool_header_encryption_key: str
     widget_jwt_secret: str
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    encryption_key: str = Field(
+        validation_alias=AliasChoices("ENCRYPTION_KEY", "TOOL_HEADER_ENCRYPTION_KEY")
+    )
+
+    # MCP
+    mcp_internal_secret: str = ""
+    mcp_internal_secret_header: str = "x-internal-secret"
+    mcp_allow_private_urls: bool = False
+    mcp_request_timeout_ms: int = 10_000
 
 
 # Single instance imported everywhere — settings are read once at startup

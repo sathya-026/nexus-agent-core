@@ -30,6 +30,10 @@ import base64
 from app.config import settings
 from app.core.observability import safe_stack
 
+from app.agent import mcp_client
+from app.database import _ASYNC_SESSIONMAKER
+from app.db.tools import _ToolRow, load_tool
+
 logger = logging.getLogger(__name__)
 
 TOOL_TIMEOUT_SECONDS = 10
@@ -64,7 +68,7 @@ def _decrypt_headers(stored: dict[str, Any]) -> dict[str, Any]:
     Returns the original dictionary if '__encrypted' is not present.
     Raises DecryptionError for malformed or invalid encrypted payloads.
     """
-    encryption_key = bytes.fromhex(settings.tool_header_encryption_key)
+    encryption_key = bytes.fromhex(settings.encryption_key)
     if not isinstance(stored, dict):
         raise TypeError("stored must be a dictionary")
 
@@ -136,7 +140,7 @@ def _decrypt_headers(stored: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def execute(tool, arguments: dict) -> ToolResult:
+async def _execute_http(tool, arguments: dict) -> ToolResult:
     """
     Execute a single tool call and return a normalised ToolResult.
 
@@ -154,6 +158,7 @@ async def execute(tool, arguments: dict) -> ToolResult:
         GET  → arguments become query parameters
         POST → arguments become the JSON request body
     """
+
     try:
         headers = _decrypt_headers(tool.headers_encrypted)
     except Exception as exc:
@@ -234,3 +239,61 @@ async def execute(tool, arguments: dict) -> ToolResult:
             output={"error": "An unexpected error occurred while calling the tool."},
             status="failed",
         )
+
+async def run_assigned_tool(
+    agent_id: str, tool_id: int, arguments: dict
+) -> tuple[int | None, ToolResult]:
+    """
+    Re-check the assignment, then execute the current definition of the tool.
+
+    Returns (tool_id to persist, result). The id is None when the tool is no
+    longer available, because its row may have been deleted. Never raises.
+    """
+    try:
+        # Own session: ToolNode runs calls in parallel and AsyncSession is not
+        # safe to share. It is closed before the outbound call.
+        async with _ASYNC_SESSIONMAKER() as db:
+            tool = await load_tool(db, agent_id, tool_id)
+    except Exception as exc:
+        logger.error(
+            "tool lookup failed",
+            extra={"tool_id": tool_id, "error_type": type(exc).__name__, "stack": safe_stack(exc)},
+        )
+        return tool_id, ToolResult(output={"error": "Could not verify the tool."}, status="failed")
+
+    if tool is None:
+        return None, ToolResult(output={"error": "This tool is no longer available."}, status="failed")
+
+    return tool_id, await execute(tool, arguments)
+
+
+async def execute(tool: _ToolRow, arguments: dict) -> ToolResult:
+    """Dispatch on tools.type. Unknown types are never executed."""
+    if tool.type in ("http", "webhook"):
+        return await _execute_http(tool, arguments)
+    if tool.type in ("mcp_internal", "mcp_external"):
+        return await _execute_mcp(tool, arguments)
+    return ToolResult(output={"error": "Tool configuration error."}, status="failed")
+
+
+async def _execute_mcp(tool: _ToolRow, arguments: dict[str, Any]) -> ToolResult:
+    try:
+        headers: dict[str, str] = dict(_decrypt_headers(tool.mcp_headers_encrypted))
+        output, is_error = await mcp_client.call_tool(
+            url=tool.mcp_endpoint_url or "",
+            headers=headers,
+            tool_name=tool.mcp_tool_name or "",
+            arguments=arguments,
+            internal=tool.type == "mcp_internal",
+        )
+    except mcp_client.McpError as exc:
+        logger.warning("mcp tool failed", extra={"tool_id": tool.id, "status": exc.status})
+        return ToolResult(output={"error": str(exc)}, status=exc.status)
+    except Exception as exc:
+        # no message or traceback text: it could contain header values
+        logger.error(
+            "mcp tool call failed unexpectedly",
+            extra={"tool_id": tool.id, "error_type": type(exc).__name__, "stack": safe_stack(exc)},
+        )
+        return ToolResult(output={"error": "Tool configuration or execution error."}, status="failed")
+    return ToolResult(output=output, status="failed" if is_error else "success")
