@@ -60,6 +60,10 @@ _KINDS: dict[str, tuple[str, str, bool, bool]] = {
 _QUOTA_MARKERS = ("insufficient_quota", "credit_balance", "perday", "per day")
 
 
+class UnsupportedModelError(Exception):
+    """The agent's provider/model pair cannot be right. Raised before any provider call."""
+
+
 @dataclass(frozen=True)
 class Failure:
     kind: str
@@ -131,6 +135,8 @@ _DB_DOWN = (
 
 
 def _kind_for(e: BaseException) -> str | None:
+    if isinstance(e, UnsupportedModelError):
+        return "bad_model"
     # our own database dropped the connection (not the model provider)
     if isinstance(e, _DB_DOWN) or getattr(e, "connection_invalidated", False):
         return "db_unavailable"

@@ -15,9 +15,14 @@ PROVIDER_MAP: dict[AIProviderType, str] = {
     AIProviderType.GEMINI: "google_genai",
 }
 
+# The SDKs retry on their own by default (Gemini 5 times, OpenAI twice), so a failing
+# provider made the user wait 20-30 seconds for an error. We turn that off and own the
+# retry policy (agent/retry.py). Timeouts are per request phase, not for the whole reply.
+CLIENT_POLICY: dict[str, Any] = {"max_retries": 0, "timeout": 30}
+
 PROVIDER_KWARGS: dict[AIProviderType, dict[str, Any]] = {
-    AIProviderType.OPENAI: {"stream_usage": True, "api_key": settings.openai_api_key},
-    AIProviderType.GEMINI: {"api_key": settings.gemini_api_key},
+    AIProviderType.OPENAI: {"stream_usage": True, "api_key": settings.openai_api_key, **CLIENT_POLICY},
+    AIProviderType.GEMINI: {"api_key": settings.gemini_api_key, **CLIENT_POLICY},
 }
 
 

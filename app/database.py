@@ -49,6 +49,7 @@ def new_async_engine(uri: URL) -> AsyncEngine:
         max_overflow=20,
         pool_timeout=30.0,
         pool_recycle=600,
+        hide_parameters=True,
     )
 
 
@@ -76,6 +77,7 @@ def get_checkpointer_pool() -> AsyncConnectionPool:
             conninfo=get_psycopg_conninfo(settings.database_url),
             max_size=10,
             kwargs={"autocommit": True},
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
     return _CHECKPOINTER_POOL
@@ -102,6 +104,6 @@ async def check_db_connection() -> bool:
             await session.execute(text("SELECT 1"))
             is_healthy = True
         except Exception as e:
-            print(f"Error: {e}")
+            logger.warning("database health check failed", extra={"error_type": type(e).__name__})
             is_healthy = False
     return is_healthy

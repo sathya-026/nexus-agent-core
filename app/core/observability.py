@@ -20,11 +20,19 @@ import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
 from app.config import settings
+
+# ASGI types spelled out here so this module only depends on starlette's helpers, not its typing aliases
+Scope = dict[str, Any]
+Message = dict[str, Any]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 logger = logging.getLogger("app.request")
 event_logger = logging.getLogger("app.event")
@@ -126,7 +134,7 @@ def event_add(key: str, n: int | float = 1) -> None:
         ev.fields[key] = ev.fields.get(key, 0) + n
 
 
-def event_append(key: str, item) -> None:
+def event_append(key: str, item: Any) -> None:
     ev = _event.get()
     if ev:
         items = ev.fields.setdefault(key, [])
@@ -222,10 +230,10 @@ class RequestContextMiddleware:
     crash log for the same request.
     """
 
-    def __init__(self, app):
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
@@ -254,7 +262,7 @@ class RequestContextMiddleware:
                 "duration_ms": round((time.perf_counter() - t0) * 1000),
             })
 
-        async def send_with_id(message):
+        async def send_with_id(message: Message) -> None:
             nonlocal status_code, started
             if message["type"] == "http.response.start":
                 started = True

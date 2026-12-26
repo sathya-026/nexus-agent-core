@@ -81,7 +81,6 @@ async def agent_node(state: ChatState, runtime: Runtime[TenantContext]) -> dict[
     ctx = runtime.context
     # rag_context="" — RAG is a tool call now, nothing to pre-inject.
     system = SystemMessage(content=build_system_prompt(ctx.agent.system_prompt, rag_context=""))
-    response = await ctx.model.ainvoke([system, *state["messages"]])
     t0 = time.monotonic()
     try:
         response = await ctx.model.ainvoke([system, *state["messages"]])
