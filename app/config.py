@@ -14,6 +14,7 @@ class Setting(BaseSettings):
 
     # Database
     database_url: str
+    db_ssl_ca_path: str | None = None
 
     #redis
     redis_url: str

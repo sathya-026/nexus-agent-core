@@ -16,7 +16,8 @@ serialize/deserialize Python lists ↔ Postgres vector columns.
 """
 
 import logging
-from typing import AsyncGenerator
+import ssl
+from typing import Any, AsyncGenerator
 
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.engine.url import URL, make_url
@@ -40,10 +41,23 @@ logger = logging.getLogger(__name__)
 # max_overflow=20: up to 20 extra connections when the pool is full
 # pool_pre_ping=True: test connections before using them (handles DB restarts)
 
+def get_asyncpg_ssl_args(url: str | URL) -> tuple[URL, dict[str, Any]]:
+    """Return the URL and connect_args for a CA-verified asyncpg connection."""
+    parsed: URL = make_url(url)
+    if not settings.db_ssl_ca_path:
+        return parsed, {}
+
+    # asyncpg's connect() rejects these libpq-style params when SQLAlchemy passes them through
+    parsed = parsed.difference_update_query(["sslmode", "sslrootcert", "ssl"])
+    # Verifies both the certificate chain and the hostname
+    context: ssl.SSLContext = ssl.create_default_context(cafile=settings.db_ssl_ca_path)
+    return parsed, {"ssl": context}
 
 def new_async_engine(uri: URL) -> AsyncEngine:
+    url, connect_args = get_asyncpg_ssl_args(uri)
     return create_async_engine(
-        uri,
+        url,
+        connect_args=connect_args,
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=20,
@@ -65,10 +79,18 @@ def register_vector_event(dbapi_connection, connection_record):
 
 def get_psycopg_conninfo(url_or_str: str | URL) -> str:
     """Strip +asyncpg driver prefix so psycopg can parse the URL."""
-    url = make_url(str(url_or_str))
+    url: URL = make_url(url_or_str)
     return url.set(drivername="postgresql").render_as_string(hide_password=False)
 
 _CHECKPOINTER_POOL: AsyncConnectionPool | None = None
+
+def get_psycopg_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"autocommit": True}
+    if settings.db_ssl_ca_path:
+        # These override any sslmode/sslrootcert in the URL
+        kwargs["sslmode"] = "verify-full"
+        kwargs["sslrootcert"] = settings.db_ssl_ca_path
+    return kwargs
 
 def get_checkpointer_pool() -> AsyncConnectionPool:
     global _CHECKPOINTER_POOL
@@ -76,7 +98,7 @@ def get_checkpointer_pool() -> AsyncConnectionPool:
         _CHECKPOINTER_POOL = AsyncConnectionPool(
             conninfo=get_psycopg_conninfo(settings.database_url),
             max_size=10,
-            kwargs={"autocommit": True},
+            kwargs=get_psycopg_kwargs(),
             check=AsyncConnectionPool.check_connection,
             open=False,
         )
