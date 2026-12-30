@@ -92,6 +92,12 @@ async def _observed_run_turn(
                     node = metadata.get("langgraph_node")
 
                     if node == "agent" and isinstance(message, AIMessageChunk):
+                        for block in message.content_blocks:
+                            if block["type"] == "reasoning" and block.get("reasoning"):
+                                await queue.put(("thinking", block["reasoning"]))
+                        for call in message.tool_call_chunks:
+                            if call.get("name") and call.get("id"):
+                                await queue.put(("step", {"id": call["id"], "name": call["name"], "state": "running"}))
                         if message.text:
                             turn_content.append(message.text)
                             event_setdefault(
@@ -106,6 +112,11 @@ async def _observed_run_turn(
 
                     elif node == "tools" and isinstance(message, ToolMessage):
                         run: ToolRun = _run_from(message)
+                        await queue.put(("step", {
+                            "id": message.tool_call_id,
+                            "name": message.name,
+                            "state": "done" if run.status == "success" else "failed",
+                        }))
                         event_append(
                             "tool_calls",
                             {

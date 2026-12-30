@@ -59,6 +59,10 @@ async def _sse_stream(
         async for event_type, payload in generator:
             if event_type == "token":
                 yield f"data: {json.dumps({'type': 'token', 'content': payload})}\n\n"
+            elif event_type == "thinking":
+                yield f"data: {json.dumps({'type': 'thinking', 'content': payload})}\n\n"
+            elif event_type == "step":
+                yield f"data: {json.dumps({'type': 'step', **payload})}\n\n"
             elif event_type == "done":
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
             elif event_type == "error":
