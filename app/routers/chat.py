@@ -21,8 +21,9 @@ from typing import Any, AsyncGenerator
 from app.core.observability import bind, get_request_id
 from app.core.redis import get_redis
 from app.core.security.widget_session import SessionDep
-from app.database import get_db
+from app.database import _ASYNC_SESSIONMAKER, get_db
 from app.agent import planner
+from app.agent.errors import Failure
 
 from app.db.conversations import get_or_create_conversation
 
@@ -77,6 +78,14 @@ async def _sse_stream(
         logger.exception("SSE wrapper failed: %s", exc)
         yield f"data: {json.dumps({'type': 'error', 'message': 'The agent encountered an error. Please try again.', 'requestId': get_request_id()})}\n\n"
 
+async def _turn_in_progress() -> AsyncGenerator[tuple[str, Any], None]:
+    yield "error", Failure(
+        "turn_in_progress", "TURN_IN_PROGRESS",
+        "I'm still working on your previous message. Please try again in a moment.",
+        True, False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Route
 # ---------------------------------------------------------------------------
@@ -107,14 +116,19 @@ async def chat(
 
     checkpointer = request.app.state.checkpointer
 
-    generator = planner.stream(
-        redis=redis,
-        checkpointer=checkpointer,  # plug in your p1-2 accessor
-        agent_id=body.agent_id,
-        org_id=session.org_id,
-        conversation_id=conversation_id,
-        user_message=body.message,
-    )
+    try:
+        generator = await planner.stream(
+            worker=request.app.state.worker,
+            sessions=_ASYNC_SESSIONMAKER,
+            redis=redis,
+            checkpointer=checkpointer,
+            agent_id=body.agent_id,
+            org_id=session.org_id,
+            conversation_id=conversation_id,
+            user_message=body.message,
+        )
+    except planner.TurnInProgress:
+        generator = _turn_in_progress()
 
     return StreamingResponse(
         _sse_stream(generator, conversation_id),

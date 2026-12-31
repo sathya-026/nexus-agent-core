@@ -13,7 +13,7 @@ from app.db.agents import _AgentRow
 @dataclass
 class TenantContext:
     """Per-invocation, request-scoped. Nothing here is persisted by the
-    checkpointer — a fresh one is built per turn, see planner._run_turn."""
+    checkpointer — a fresh one is built per turn, see planner.ChatTurn."""
     db: AsyncSession
     redis: Redis
     agent_id: str

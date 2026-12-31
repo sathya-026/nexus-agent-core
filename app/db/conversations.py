@@ -51,31 +51,3 @@ async def get_or_create_conversation(
     except Exception as e:
         db_error("get_or_create_conversation", e)
         await db.rollback()
-
-
-async def update_conversation_stats(
-    db: AsyncSession,
-    conversation_id: str,
-    tokens_delta: int,
-) -> None:
-    """
-    Increment total_tokens + message_count, refresh last_message_at.
-    Denormalized for O(1) dashboard queries — avoids COUNT/SUM over messages.
-    """
-    try:
-        await db.execute(
-            text("""
-                UPDATE conversations
-                SET
-                    total_tokens    = total_tokens + :tokens,
-                    message_count   = message_count + 1,
-                    last_message_at = NOW()
-                WHERE id = :conv_id
-            """),
-            {"conv_id": conversation_id, "tokens": tokens_delta},
-        )
-        await db.commit()
-    except Exception as e:
-        db_error("update_conversation_stats", e)
-        await db.rollback()
-

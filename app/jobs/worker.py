@@ -32,21 +32,22 @@ class Worker:
         *,
         concurrency: int = 2,
         poll_s: float = 2.0,
-        lease_s: int = 60,
+        lease_s: int = 30,
         timeout_s: int = 900,
         backoff_s: float = 10.0,
-        shutdown_grace_s: float = 20.0,
+        shutdown_grace_s: float = 5.0,
     ) -> None:
         self.id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self._sessions = sessions
         self._handlers = handlers
         self._concurrency = concurrency
         self._poll_s = poll_s
-        self._lease_s = lease_s
+        self.lease_s = lease_s
         self._timeout_s = timeout_s
         self._backoff_s = backoff_s
         self._grace_s = shutdown_grace_s
-        self._running: set[asyncio.Task] = set()
+        self._running: set[asyncio.Task] = set()  # claimed from the queue
+        self._inline: set[asyncio.Task] = set()  # submitted by this process (live chat)
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self._loop: asyncio.Task | None = None
@@ -55,13 +56,25 @@ class Worker:
         self._loop = asyncio.create_task(self._run())
         logger.info("job worker started", extra={"worker_id": self.id, "concurrency": self._concurrency})
 
+    def submit(self, job: Job, handler: JobHandler) -> asyncio.Task:
+        """
+        Run a job this process already holds (live chat). Same lease, heartbeat and
+        release as a polled job, but it starts now and takes no concurrency slot.
+        """
+        task = asyncio.create_task(self._execute(job, handler))
+        self._inline.add(task)
+        task.add_done_callback(self._inline.discard)
+        task.add_done_callback(self._log_crash)
+        return task
+
     async def stop(self) -> None:
         self._stop.set()
         self._wake.set()
         if self._loop:
             await self._loop
-        if self._running:
-            _, pending = await asyncio.wait(self._running, timeout=self._grace_s)
+        running = self._running | self._inline
+        if running:
+            _, pending = await asyncio.wait(running, timeout=self._grace_s)
             for task in pending:
                 task.cancel()  # _execute releases the job
             await asyncio.gather(*pending, return_exceptions=True)
@@ -75,7 +88,7 @@ class Worker:
             try:
                 if time.monotonic() >= next_reap:
                     await self._reap()
-                    next_reap = time.monotonic() + self._lease_s / 2
+                    next_reap = time.monotonic() + self.lease_s / 2
                 await self._fill()
             except Exception:
                 logger.exception("job poll failed")
@@ -89,28 +102,30 @@ class Worker:
     async def _fill(self) -> None:
         while len(self._running) < self._concurrency and not self._stop.is_set():
             async with self._sessions() as db:
-                job = await queue.claim(db, self.id, list(self._handlers), self._lease_s)
+                job = await queue.claim(db, self.id, list(self._handlers), self.lease_s)
             if job is None:
                 return
-            task = asyncio.create_task(self._execute(job))
+            task = asyncio.create_task(self._execute(job, self._handlers[job.type]))
             self._running.add(task)
             task.add_done_callback(self._done)
 
     def _done(self, task: asyncio.Task) -> None:
         self._running.discard(task)
         self._wake.set()  # a slot is free
+        self._log_crash(task)
+
+    def _log_crash(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception():
             # The lease will expire and the job will be picked up again
             logger.error("job task crashed: %r", task.exception())
 
     # ── One job ──────────────────────────────────────────────────────────────
 
-    async def _execute(self, job: Job) -> None:
+    async def _execute(self, job: Job, handler: JobHandler) -> None:
         bind(job_id=job.id, agent_id=job.agent_id, org_id=job.org_id,
              **({"request_id": job.request_id} if job.request_id else {}))
-        handler = self._handlers[job.type]
 
-        async with wide_event("job"):
+        async with wide_event(getattr(handler, "event_name", "job")):
             event_set(job_type=job.type, attempt=job.attempts, **job.input)
             stop_beat = asyncio.Event()
             work = asyncio.create_task(
@@ -155,10 +170,10 @@ class Worker:
 
     async def _heartbeat(self, job: Job, work: asyncio.Task, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            await asyncio.sleep(self._lease_s / 3)
+            await asyncio.sleep(self.lease_s / 3)
             try:
                 async with self._sessions() as db:
-                    owned = await queue.heartbeat(db, job, self._lease_s)
+                    owned = await queue.heartbeat(db, job, self.lease_s)
             except Exception:
                 logger.warning("job heartbeat failed", exc_info=True)
                 continue

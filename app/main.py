@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import check_db_connection, _ASYNC_ENGINE, _ASYNC_SESSIONMAKER, get_checkpointer_pool
 from app.routers import chat
+from app.agent.planner import ChatTurn
 from app.jobs.index_document import IndexDocument
 from app.jobs.worker import Worker
 
@@ -49,19 +50,21 @@ async def lifespan(app: FastAPI):
     app.state.redis = create_redis_client(settings.redis_url)
     logger.info("Redis client created.")
 
-    worker: Worker | None = None
+    worker = Worker(
+        _ASYNC_SESSIONMAKER,
+        {
+            "index_document": IndexDocument(_ASYNC_SESSIONMAKER, app.state.redis),
+            "chat_turn": ChatTurn(_ASYNC_SESSIONMAKER, app.state.redis, checkpointer),  # resumes
+        },
+        concurrency=settings.worker_concurrency,
+    )
+    app.state.worker = worker  # live chat turns run through it even when polling is off
     if settings.run_worker:
-        worker = Worker(
-            _ASYNC_SESSIONMAKER,
-            {"index_document": IndexDocument(_ASYNC_SESSIONMAKER, app.state.redis)},
-            concurrency=settings.worker_concurrency,
-        )
         worker.start()
 
     yield
     # Shutdown
-    if worker:
-        await worker.stop()  # before the pools it uses are closed
+    await worker.stop()  # before the pools it uses are closed
     await pool.close()
     await _ASYNC_ENGINE.dispose()
     await app.state.redis.aclose()

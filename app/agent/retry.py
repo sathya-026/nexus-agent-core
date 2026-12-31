@@ -27,7 +27,7 @@ MAX_RETRIES = 1
 _RETRY_DELAY = {"rate_limited": 2.0, "overloaded": 0.5, "db_unavailable": 0.3}
 
 
-async def _resume_input(
+async def resume_input(
     graph: CompiledStateGraph, config: RunnableConfig, turn_message: HumanMessage,
 ) -> dict[str, Any] | None:
     """None: this turn's message is already in the checkpoint, resume from it.
@@ -48,6 +48,8 @@ async def stream_with_retry(
         try:
             async for message, metadata in graph.astream(
                 graph_input, context=context, config=config, stream_mode="messages",
+                # tool calls must be saved before they run, or a resume can't know about them
+                durability="sync",
             ):
                 node = metadata.get("langgraph_node")
                 if node == "agent" and isinstance(message, AIMessageChunk) and message.text:
@@ -64,7 +66,7 @@ async def stream_with_retry(
             if delay is None or streamed or retries >= MAX_RETRIES:
                 raise
             try:
-                graph_input = await _resume_input(graph, config, turn_message)
+                graph_input = await resume_input(graph, config, turn_message)
             except Exception:
                 raise exc  # can't tell what was saved: don't risk a duplicate
             retries += 1
