@@ -32,6 +32,7 @@ from app.config import settings
 
 MODEL = "gemini-embedding-001"
 DIMENSIONS = 1536
+_BATCH_SIZE = 100
 
 
 class GeminiEmbeddingProvider(EmbeddingProvider):
@@ -65,15 +66,16 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
         Not used by the router today, but part of the contract for future
         RAG-side usage.
         """
-        if not texts:
-            return []
-
-        result = await self._client.aio.models.embed_content(
-            model=MODEL,
-            contents=texts,
-            config=gtypes.EmbedContentConfig(
-                task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=self._dimensions,
-            ),
-        )
-        return [list(e.values) for e in result.embeddings]
+        vectors: list[list[float]] = []
+        # The API accepts at most 100 texts per request
+        for start in range(0, len(texts), _BATCH_SIZE):
+            result = await self._client.aio.models.embed_content(
+                model=MODEL,
+                contents=texts[start:start + _BATCH_SIZE],
+                config=gtypes.EmbedContentConfig(
+                    task_type="RETRIEVAL_DOCUMENT",
+                    output_dimensionality=self._dimensions,
+                ),
+            )
+            vectors.extend(list(e.values) for e in result.embeddings)
+        return vectors

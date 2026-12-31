@@ -26,10 +26,17 @@ PROVIDER_KWARGS: dict[AIProviderType, dict[str, Any]] = {
 }
 
 
-def get_provider(llm_provider: str, llm_model: str, **overrides) -> BaseChatModel:
-    key = AIProviderType(llm_provider.lower())  # ValueError on unknown value
-    provider = PROVIDER_MAP.get(key)
+def get_provider(llm_provider: str, llm_model: str, **overrides: Any) -> BaseChatModel:
+    key: AIProviderType = AIProviderType(llm_provider.lower())
+    provider: str | None = PROVIDER_MAP.get(key)
     if provider is None:
         raise ValueError(f"Unsupported llm_provider: {llm_provider}")
-    kwargs = {**PROVIDER_KWARGS.get(key, {}), **overrides}
+
+    thinking: dict[str, Any] = {}
+    if key is AIProviderType.GEMINI:
+        thinking = {"include_thoughts": True}
+    elif key is AIProviderType.OPENAI and llm_model.startswith("gpt-6"):
+        thinking = {"reasoning": {"effort": "low", "summary": "auto"}}
+
+    kwargs: dict[str, Any] = {**PROVIDER_KWARGS.get(key, {}), **thinking, **overrides}
     return init_chat_model(model=llm_model, model_provider=provider, **kwargs)

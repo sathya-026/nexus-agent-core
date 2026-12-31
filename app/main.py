@@ -5,8 +5,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.database import check_db_connection, _ASYNC_ENGINE, get_checkpointer_pool
-from app.routers import indexing, chat
+from app.database import check_db_connection, _ASYNC_ENGINE, _ASYNC_SESSIONMAKER, get_checkpointer_pool
+from app.routers import chat
+from app.jobs.index_document import IndexDocument
+from app.jobs.worker import Worker
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from app.core.redis import create_redis_client
@@ -47,8 +49,19 @@ async def lifespan(app: FastAPI):
     app.state.redis = create_redis_client(settings.redis_url)
     logger.info("Redis client created.")
 
+    worker: Worker | None = None
+    if settings.run_worker:
+        worker = Worker(
+            _ASYNC_SESSIONMAKER,
+            {"index_document": IndexDocument(_ASYNC_SESSIONMAKER, app.state.redis)},
+            concurrency=settings.worker_concurrency,
+        )
+        worker.start()
+
     yield
     # Shutdown
+    if worker:
+        await worker.stop()  # before the pools it uses are closed
     await pool.close()
     await _ASYNC_ENGINE.dispose()
     await app.state.redis.aclose()
@@ -87,7 +100,6 @@ app.add_middleware(
 
 # ── Routers ───────────────────────────────────────────────────────────────────
 
-app.include_router(indexing.router, prefix="/indexing", tags=["RAG Indexing"])
 app.include_router(chat.router)
 
 

@@ -42,6 +42,10 @@ class Setting(BaseSettings):
     chunk_overlap: int = 80  # tokens
     rag_top_k: int = 4  # chunks retrieved per query
 
+    # Background jobs
+    run_worker: bool = True
+    worker_concurrency: int = 2  # jobs processed at once per process
+
     # Internal service auth
     nestjs_url: str = "http://localhost:3001"
     internal_secret: str = "temporary"
