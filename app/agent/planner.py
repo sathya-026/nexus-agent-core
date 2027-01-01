@@ -14,12 +14,19 @@ import json
 import logging
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Coroutine
 
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.errors import GraphRecursionError
+from langgraph.graph import START
 from langgraph.graph.state import CompiledStateGraph
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,7 +48,16 @@ from app.core.observability import (
 from app.db.agents import load_agent
 from app.db.analytics import log_event
 from app.db.tools import load_tools
-from app.db.turns import CHAT_TURN, load_turn, record_tool_call, save_reply, start_turn
+from app.db.turns import (
+    CHAT_TURN,
+    delete_replaced,
+    load_turn,
+    record_tool_call,
+    replaced_content,
+    save_reply,
+    start_turn,
+    stop_requested,
+)
 from app.jobs.queue import Job
 from app.jobs.types import Commit, PermanentJobError
 from app.jobs.worker import Worker
@@ -59,6 +75,10 @@ _STEP_LIMIT_ALONE = (
     "or narrowing the request?"
 )
 _STEP_LIMIT_SUFFIX = "\n\n_(stopped early — reached my step limit before finishing)_"
+_STOPPED_ALONE = "_(stopped)_"
+_STOPPED_SUFFIX = "\n\n_(stopped)_"
+# How often a running turn looks for a stop request
+_STOP_POLL_S = 0.7
 _GAVE_UP = "Sorry, I was interrupted and couldn't finish this reply. Please send your message again."
 _INTERRUPTED = Failure(
     "interrupted",
@@ -90,6 +110,7 @@ class ChatTurn:
         self._checkpointer = checkpointer
         self._stream = stream
         self.failure: Failure | None = None
+        self._streamed: list[str] = []  # reply text sent so far, for a stopped turn
         self.finished = False  # a final event has been sent to the stream
 
     # ── JobHandler ───────────────────────────────────────────────────────────
@@ -153,13 +174,23 @@ class ChatTurn:
 
         start = time.monotonic()
         async with self._graph(job) as (graph, context, config, safe_tools):
-            message = HumanMessage(content=turn.content, id=job.id)
-            note = ""
+            # row_id lets a later edit find this message in the checkpoint
+            message = HumanMessage(
+                content=turn.content,
+                id=job.id,
+                response_metadata={"row_id": job.input["user_message_id"]},
+            )
+            await self._rewind(job, graph, config)
+            note = marker = ""
             try:
                 if self._stream:
-                    await self._stream_turn(job, graph, message, context, config, start)
+                    work = self._stream_turn(job, graph, message, context, config, start)
                 else:
-                    await self._resume_turn(graph, message, context, config, safe_tools)
+                    work = self._resume_turn(graph, message, context, config, safe_tools)
+                if await self._unless_stopped(job, work):
+                    note = "stopped"
+                    event_set(outcome="stopped")
+                    marker = await self._save_stopped(job, graph, config, message)
             except GraphRecursionError:
                 event_set(outcome="recursion_limit")
                 async with self._sessions() as db:
@@ -175,11 +206,13 @@ class ChatTurn:
 
             replies, tool_messages = await self._turn_messages(graph, config, job)
             await self._record(job, tool_messages)
-            if note:
+            if note == "limit":
                 await self._close_tool_calls(job, graph, config)
 
         content = "".join(m.text for m in replies)
-        if note:
+        if marker and self._stream:  # already part of content, via the checkpoint
+            self._stream.put_nowait(("token", marker))
+        elif note == "limit":
             suffix = _STEP_LIMIT_SUFFIX if content else _STEP_LIMIT_ALONE
             content += suffix
             if self._stream:
@@ -237,6 +270,7 @@ class ChatTurn:
                         )
                 if chunk.text:
                     event_setdefault(ttft_ms=int((time.monotonic() - start) * 1000))
+                    self._streamed.append(chunk.text)
                     self._stream.put_nowait(("token", chunk.text))
             elif node == "tools" and isinstance(chunk, ToolMessage):
                 self._stream.put_nowait(
@@ -284,6 +318,102 @@ class ChatTurn:
         await graph.ainvoke(
             graph_input, context=context, config=config, durability="sync"
         )
+
+    # ── Stop and edit ────────────────────────────────────────────────────────
+
+    async def _unless_stopped(self, job: Job, work: Coroutine[Any, Any, None]) -> bool:
+        """Run `work`, cancelling it if the visitor asks to stop. True if stopped."""
+        if self._stream is None:  # a stop may have been asked while the turn was queued
+            async with self._sessions() as db:
+                if await stop_requested(db, job.id):
+                    work.close()
+                    return True
+        running = asyncio.create_task(work)
+        watcher = asyncio.create_task(self._wait_for_stop(job))
+        try:
+            await asyncio.wait({running, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if running.done():
+                running.result()  # raises what the turn raised
+                return False
+            return True
+        finally:  # also on shutdown or a lost lease: asyncio.wait leaves tasks running
+            watcher.cancel()
+            running.cancel()
+            await asyncio.gather(running, watcher, return_exceptions=True)
+
+    async def _wait_for_stop(self, job: Job) -> None:
+        while True:
+            await asyncio.sleep(_STOP_POLL_S)
+            try:
+                async with self._sessions() as db:
+                    if await stop_requested(db, job.id):
+                        return
+            except Exception:
+                logger.warning("stop check failed", exc_info=True)
+
+    async def _save_stopped(
+        self,
+        job: Job,
+        graph: CompiledStateGraph,
+        config: RunnableConfig,
+        message: HumanMessage,
+    ) -> str:
+        """
+        Leave the checkpoint as a finished turn: tool calls answered, and the text
+        the visitor saw kept as the reply, so the model remembers what they read.
+        """
+        await self._close_tool_calls(job, graph, config)
+        messages = (await graph.aget_state(config)).values.get("messages", [])
+        added: list[Any] = []
+        if not any(m.id == message.id for m in messages):  # stopped before the first save
+            added = [message]
+            messages = [message]
+        start = next(i for i, m in enumerate(messages) if m.id == message.id)
+        saved = "".join(m.text for m in messages[start + 1 :] if isinstance(m, AIMessage))
+        unsaved = "".join(self._streamed)[len(saved) :]
+        last = messages[-1]
+        if not unsaved and isinstance(last, AIMessage) and not last.tool_calls:
+            return ""  # the reply had already finished
+        marker = _STOPPED_SUFFIX if saved or unsaved else _STOPPED_ALONE
+        added.append(AIMessage(content=unsaved + marker))
+        await graph.aupdate_state(config, {"messages": added}, as_node="agent")
+        return marker
+
+    async def _rewind(
+        self, job: Job, graph: CompiledStateGraph, config: RunnableConfig
+    ) -> None:
+        """
+        For an edit: drop the old message and what followed from both copies of the
+        history. The checkpoint goes first, so a crash in between repeats safely.
+        """
+        old_id: int | None = job.input.get("replaces_message_id")
+        if old_id is None:
+            return
+        conversation_id: str = job.input["conversation_id"]
+        async with self._sessions() as db:
+            old = await replaced_content(db, conversation_id, old_id)
+        if old is None:
+            return  # done by an earlier attempt
+
+        messages = (await graph.aget_state(config)).values.get("messages", [])
+        last_human = next(
+            (i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)),
+            None,
+        )
+        removals: list[RemoveMessage] = []
+        if last_human is not None:
+            found = messages[last_human]
+            row_id = found.response_metadata.get("row_id")
+            # Messages saved before row_id existed are matched on their text. A message
+            # that never reached the checkpoint matches neither, and nothing is removed.
+            if row_id == old_id or (row_id is None and found.content == old.content):
+                removals = [RemoveMessage(id=m.id) for m in messages[last_human:]]
+        if removals:
+            # As START: a fixed edge, so this works even if no messages are left.
+            # The new message then begins an ordinary run.
+            await graph.aupdate_state(config, {"messages": removals}, as_node=START)
+        async with self._sessions() as db:
+            await delete_replaced(db, conversation_id, old_id, job.input["user_message_id"])
 
     # ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -441,6 +571,7 @@ async def stream(
     org_id: str,
     conversation_id: str,
     user_message: str,
+    replace_last: bool = False,
 ) -> AsyncIterator[tuple[str, Any]]:
     """
     Start a turn and return its (event_type, payload) events. The turn runs as its
@@ -456,6 +587,7 @@ async def stream(
             conversation_id=conversation_id,
             content=user_message,
             request_id=get_request_id(),
+            replace_last=replace_last,
         )
     if job is None:
         raise TurnInProgress

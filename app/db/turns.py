@@ -24,6 +24,7 @@ async def start_turn(
     conversation_id: str,
     content: str,
     request_id: str | None,
+    replace_last: bool = False,
 ) -> Job | None:
     """
     Save the user's message and the turn's job in one transaction, already held by
@@ -48,8 +49,20 @@ async def start_turn(
         await db.rollback()
         return None
 
+    replaces: int | None = None
+    if replace_last:  # read before the new message becomes the last one
+        replaces = (await db.execute(
+            text("""
+                SELECT id FROM messages WHERE conversation_id = :id AND role = 'user'
+                ORDER BY sequence_number DESC LIMIT 1
+            """),
+            {"id": conversation_id},
+        )).scalar_one_or_none()
+
     message_id = await insert_message(db, conversation_id, "user", content)
     data = {"conversation_id": conversation_id, "user_message_id": message_id}  # no text: input is logged
+    if replaces is not None:
+        data["replaces_message_id"] = replaces
     await db.execute(
         text("UPDATE jobs SET input = CAST(:input AS jsonb) WHERE id = :id"),
         {"id": job_id, "input": json.dumps(data)},
@@ -77,6 +90,57 @@ async def load_turn(db: AsyncSession, job: Job, max_age_s: int) -> Any | None:
         },
     )
     return result.first()
+
+
+async def replaced_content(db: AsyncSession, conversation_id: str, message_id: int) -> Any | None:
+    """The message an edit replaces. None once it has been removed."""
+    result = await db.execute(
+        text("SELECT content FROM messages WHERE id = :id AND conversation_id = :conversation_id"),
+        {"id": message_id, "conversation_id": conversation_id},
+    )
+    return result.first()
+
+
+async def delete_replaced(
+    db: AsyncSession, conversation_id: str, first_id: int, new_id: int
+) -> None:
+    """Remove the edited message and everything it led to, up to the new message."""
+    params = {"conversation_id": conversation_id, "first": first_id, "new": new_id}
+    doomed = """
+        SELECT id FROM messages
+        WHERE conversation_id = :conversation_id
+          AND sequence_number >= (SELECT sequence_number FROM messages WHERE id = :first)
+          AND sequence_number < (SELECT sequence_number FROM messages WHERE id = :new)
+    """
+    await db.execute(text(f"DELETE FROM tool_calls WHERE message_id IN ({doomed})"), params)
+    removed = await db.execute(text(f"DELETE FROM messages WHERE id IN ({doomed}) RETURNING role"), params)
+    counted = sum(row.role == "assistant" for row in removed.fetchall())
+    # message_count goes up once per saved reply. total_tokens stays: those were spent
+    await db.execute(
+        text("UPDATE conversations SET message_count = GREATEST(message_count - :n, 0) WHERE id = :id"),
+        {"n": counted, "id": conversation_id},
+    )
+    await db.commit()
+
+
+async def request_stop(db: AsyncSession, conversation_id: str) -> bool:
+    """Flag the conversation's unfinished turn. Whoever runs it sees the flag."""
+    result = await db.execute(
+        text("""
+            UPDATE jobs SET result = jsonb_set(COALESCE(result, '{}'), '{stop}', 'true'), updated_at = now()
+            WHERE dedupe_key = :dedupe AND status IN ('queued', 'running')
+        """),
+        {"dedupe": f"{CHAT_TURN}:{conversation_id}"},
+    )
+    await db.commit()
+    return result.rowcount == 1
+
+
+async def stop_requested(db: AsyncSession, job_id: str) -> bool:
+    result = await db.execute(
+        text("SELECT result->>'stop' FROM jobs WHERE id = :id"), {"id": job_id}
+    )
+    return result.scalar_one_or_none() == "true"
 
 
 async def insert_message(

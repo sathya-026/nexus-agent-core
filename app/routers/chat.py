@@ -26,6 +26,7 @@ from app.agent import planner
 from app.agent.errors import Failure
 
 from app.db.conversations import get_or_create_conversation
+from app.db.turns import request_stop
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,13 @@ class ChatRequest(BaseModel):
         ..., description="Session UUID"
     )
     message: str = Field(..., min_length=1, max_length=4000)
+    edit_last: bool = Field(False, description="Replace the last user message and its reply")
+
+
+class StopRequest(BaseModel):
+    agent_id: str
+    access_type: str
+    session_id: str
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +94,15 @@ async def _turn_in_progress() -> AsyncGenerator[tuple[str, Any], None]:
     )
 
 
+def _authorize(session: Any, access_type: str, agent_id: str, session_id: str) -> None:
+    if access_type == 'private' and session.email == None:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if agent_id != session.agent_id:
+        raise HTTPException(status_code=403, detail="Agent mismatch")
+    if session_id != session.session_id:
+        raise HTTPException(status_code=403, detail="Session mismatch")
+
+
 # ---------------------------------------------------------------------------
 # Route
 # ---------------------------------------------------------------------------
@@ -103,12 +120,7 @@ async def chat(
     Run the ReAct planner and stream the response to Widget
     """
 
-    if body.access_type == 'private' and session.email == None:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    if body.agent_id != session.agent_id:
-        raise HTTPException(status_code=403, detail="Agent mismatch")
-    if body.session_id != session.session_id:
-        raise HTTPException(status_code=403, detail="Session mismatch")    
+    _authorize(session, body.access_type, body.agent_id, body.session_id)
 
     conversation_id = await get_or_create_conversation(db=db, agent_id=body.agent_id, session_id=body.session_id)
 
@@ -126,6 +138,7 @@ async def chat(
             org_id=session.org_id,
             conversation_id=conversation_id,
             user_message=body.message,
+            replace_last=body.edit_last,
         )
     except planner.TurnInProgress:
         generator = _turn_in_progress()
@@ -141,3 +154,19 @@ async def chat(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/stop", status_code=status.HTTP_200_OK)
+async def stop(
+    session: SessionDep,
+    body: StopRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, bool]:
+    """
+    Stop the reply being written. The open /chat stream then ends with `done`.
+    Closing that stream does not stop anything.
+    """
+    _authorize(session, body.access_type, body.agent_id, body.session_id)
+    conversation_id = await get_or_create_conversation(db=db, agent_id=body.agent_id, session_id=body.session_id)
+    bind(agent_id=body.agent_id, org_id=session.org_id, conversation_id=conversation_id)
+    return {"stopping": await request_stop(db, conversation_id)}
