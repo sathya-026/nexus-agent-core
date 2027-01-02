@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -9,6 +10,7 @@ from app.database import check_db_connection, _ASYNC_ENGINE, _ASYNC_SESSIONMAKER
 from app.routers import chat
 from app.agent.planner import ChatTurn
 from app.jobs.index_document import IndexDocument
+from app.jobs.sweep import run_sweeper
 from app.jobs.worker import Worker
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -60,11 +62,16 @@ async def lifespan(app: FastAPI):
         reserved={"chat_turn": settings.chat_recovery_concurrency},  # a visitor is waiting
     )
     app.state.worker = worker  # live chat turns run through it even when polling is off
+    sweeper: asyncio.Task | None = None
     if settings.run_worker:
         worker.start()
+        sweeper = asyncio.create_task(run_sweeper(_ASYNC_SESSIONMAKER))
 
     yield
     # Shutdown
+    if sweeper:
+        sweeper.cancel()
+        await asyncio.gather(sweeper, return_exceptions=True)
     await worker.stop()  # before the pools it uses are closed
     await pool.close()
     await _ASYNC_ENGINE.dispose()
