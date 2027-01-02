@@ -31,45 +31,49 @@ async def start_turn(
     this process. None if the conversation still has a turn in progress.
     """
     job_id = str(uuid.uuid4())
-    inserted = await db.execute(
+    # One statement, so one round trip. The message id is taken from its sequence up
+    # front because the job's input needs it. No text in input: it is logged.
+    # A conflicting job inserts nothing, and the message is only inserted from the job.
+    result = await db.execute(
         text("""
-            INSERT INTO jobs (id, org_id, agent_id, type, input, status, attempts, max_attempts,
-                              locked_by, lease_expires_at, dedupe_key, request_id)
-            VALUES (:id, :org_id, :agent_id, :type, '{}', 'running', 1, 3,
-                    :worker, now() + make_interval(secs => :lease), :dedupe, :request_id)
-            ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING
+            WITH job AS (
+                INSERT INTO jobs (id, org_id, agent_id, type, input, status, attempts, max_attempts,
+                                  locked_by, lease_expires_at, dedupe_key, request_id)
+                VALUES (:id, :org_id, :agent_id, :type,
+                        jsonb_strip_nulls(jsonb_build_object(
+                            'conversation_id', CAST(:conversation_key AS text),
+                            'user_message_id', nextval('messages_id_seq'),
+                            'replaces_message_id', CASE WHEN CAST(:replace_last AS boolean) THEN (
+                                SELECT id FROM messages
+                                WHERE conversation_id = :conversation_id AND role = 'user'
+                                ORDER BY sequence_number DESC LIMIT 1
+                            ) END)),
+                        'running', 1, 3,
+                        :worker, now() + make_interval(secs => :lease), :dedupe, :request_id)
+                ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING
+                RETURNING input
+            ), message AS (
+                INSERT INTO messages (id, conversation_id, role, content)
+                SELECT CAST(input ->> 'user_message_id' AS bigint), :conversation_id, 'user', :content
+                FROM job
+            )
+            SELECT input FROM job
         """),
         {
             "id": job_id, "org_id": org_id, "agent_id": agent_id, "type": CHAT_TURN,
             "worker": worker_id, "lease": lease_s,
             "dedupe": f"{CHAT_TURN}:{conversation_id}", "request_id": request_id,
+            "conversation_id": conversation_id, "conversation_key": conversation_id,
+            "content": content, "replace_last": replace_last,
         },
     )
-    if inserted.rowcount != 1:
+    row = result.first()
+    if row is None:
         await db.rollback()
         return None
-
-    replaces: int | None = None
-    if replace_last:  # read before the new message becomes the last one
-        replaces = (await db.execute(
-            text("""
-                SELECT id FROM messages WHERE conversation_id = :id AND role = 'user'
-                ORDER BY sequence_number DESC LIMIT 1
-            """),
-            {"id": conversation_id},
-        )).scalar_one_or_none()
-
-    message_id = await insert_message(db, conversation_id, "user", content)
-    data = {"conversation_id": conversation_id, "user_message_id": message_id}  # no text: input is logged
-    if replaces is not None:
-        data["replaces_message_id"] = replaces
-    await db.execute(
-        text("UPDATE jobs SET input = CAST(:input AS jsonb) WHERE id = :id"),
-        {"id": job_id, "input": json.dumps(data)},
-    )
     await db.commit()
     return Job(
-        id=job_id, org_id=org_id, agent_id=agent_id, type=CHAT_TURN, input=data,
+        id=job_id, org_id=org_id, agent_id=agent_id, type=CHAT_TURN, input=row.input,
         attempts=1, max_attempts=3, worker_id=worker_id, request_id=request_id,
     )
 

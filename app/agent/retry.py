@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessageChunk, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Durability
 
 from app.agent.context import TenantContext
 from app.agent.errors import classify
@@ -39,6 +40,7 @@ async def resume_input(
 
 async def stream_with_retry(
     graph: CompiledStateGraph, turn_message: HumanMessage, context: TenantContext, config: RunnableConfig,
+    durability: Durability,
 ) -> AsyncIterator[tuple[Any, dict[str, Any]]]:
     """Same items as graph.astream(..., stream_mode="messages"). turn_message needs an explicit id."""
     graph_input: dict[str, Any] | None = {"messages": [turn_message]}
@@ -48,8 +50,7 @@ async def stream_with_retry(
         try:
             async for message, metadata in graph.astream(
                 graph_input, context=context, config=config, stream_mode="messages",
-                # tool calls must be saved before they run, or a resume can't know about them
-                durability="sync",
+                durability=durability,
             ):
                 node = metadata.get("langgraph_node")
                 if node == "agent" and isinstance(message, AIMessageChunk) and message.text:

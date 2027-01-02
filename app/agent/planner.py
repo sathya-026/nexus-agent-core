@@ -28,6 +28,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import START
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Durability
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -104,11 +105,13 @@ class ChatTurn:
         redis: Redis,
         checkpointer: AsyncPostgresSaver,
         stream: asyncio.Queue | None = None,
+        content: str | None = None,
     ) -> None:
         self._sessions = sessions
         self._redis = redis
         self._checkpointer = checkpointer
         self._stream = stream
+        self._content = content  # the visitor's text, known only to the live request
         self.failure: Failure | None = None
         self._streamed: list[str] = []  # reply text sent so far, for a stopped turn
         self.finished = False  # a final event has been sent to the stream
@@ -163,20 +166,22 @@ class ChatTurn:
 
     async def _run(self, job: Job) -> Commit:
         conversation_id: str = job.input["conversation_id"]
-        async with self._sessions() as db:
-            turn = await load_turn(db, job, _MAX_RESUME_AGE_S)
-        if turn is None:
-            raise PermanentJobError("The turn's message no longer exists")
-        if self._stream is None:
+        content = self._content
+        if self._stream is None:  # resumed: all we have is what was saved
+            async with self._sessions() as db:
+                turn = await load_turn(db, job, _MAX_RESUME_AGE_S)
+            if turn is None:
+                raise PermanentJobError("The turn's message no longer exists")
             event_set(resumed=True)
             if turn.expired:
                 raise PermanentJobError("Too old to resume")
+            content = turn.content
 
         start = time.monotonic()
-        async with self._graph(job) as (graph, context, config, safe_tools):
+        async with self._graph(job) as (graph, context, config, safe_tools, durability):
             # row_id lets a later edit find this message in the checkpoint
             message = HumanMessage(
-                content=turn.content,
+                content=content,
                 id=job.id,
                 response_metadata={"row_id": job.input["user_message_id"]},
             )
@@ -184,9 +189,13 @@ class ChatTurn:
             note = marker = ""
             try:
                 if self._stream:
-                    work = self._stream_turn(job, graph, message, context, config, start)
+                    work = self._stream_turn(
+                        job, graph, message, context, config, start, durability
+                    )
                 else:
-                    work = self._resume_turn(graph, message, context, config, safe_tools)
+                    work = self._resume_turn(
+                        graph, message, context, config, safe_tools, durability
+                    )
                 if await self._unless_stopped(job, work):
                     note = "stopped"
                     event_set(outcome="stopped")
@@ -249,8 +258,11 @@ class ChatTurn:
         context: TenantContext,
         config: RunnableConfig,
         start: float,
+        durability: Durability,
     ) -> None:
-        async for chunk, metadata in stream_with_retry(graph, message, context, config):
+        async for chunk, metadata in stream_with_retry(
+            graph, message, context, config, durability
+        ):
             node = metadata.get("langgraph_node")
             if node == "agent" and isinstance(chunk, AIMessageChunk):
                 for block in chunk.content_blocks:
@@ -298,6 +310,7 @@ class ChatTurn:
         context: TenantContext,
         config: RunnableConfig,
         safe_tools: set[str],
+        durability: Durability,
     ) -> None:
         graph_input = await resume_input(graph, config, message)
         if graph_input is None:
@@ -316,7 +329,7 @@ class ChatTurn:
                     as_node="tools",
                 )
         await graph.ainvoke(
-            graph_input, context=context, config=config, durability="sync"
+            graph_input, context=context, config=config, durability=durability
         )
 
     # ── Stop and edit ────────────────────────────────────────────────────────
@@ -421,7 +434,7 @@ class ChatTurn:
     async def _graph(
         self, job: Job
     ) -> AsyncIterator[
-        tuple[CompiledStateGraph, TenantContext, RunnableConfig, set[str]]
+        tuple[CompiledStateGraph, TenantContext, RunnableConfig, set[str], Durability]
     ]:
         conversation_id: str = job.input["conversation_id"]
         async with self._sessions() as db:
@@ -455,7 +468,14 @@ class ChatTurn:
                 "configurable": {"thread_id": f"{job.org_id}:conv:{conversation_id}"},
                 "recursion_limit": 2 * MAX_ITERATIONS + 2,
             }
-            yield build_chat_graph(tools, self._checkpointer), context, config, safe
+            # "sync" saves each step before the next one starts, at the cost of a wait
+            # per step. It is only needed so that a resume can see a call that must not
+            # be repeated; with reads alone the save can happen alongside.
+            durability: Durability = (
+                "sync" if any(t.name not in safe for t in tools) else "async"
+            )
+            graph = build_chat_graph(tools, self._checkpointer)
+            yield graph, context, config, safe, durability
 
     async def _turn_messages(
         self, graph: CompiledStateGraph, config: RunnableConfig, job: Job
@@ -593,7 +613,7 @@ async def stream(
         raise TurnInProgress
 
     events: asyncio.Queue = asyncio.Queue()
-    handler = ChatTurn(sessions, redis, checkpointer, events)
+    handler = ChatTurn(sessions, redis, checkpointer, events, user_message)
 
     def finished(task: asyncio.Task) -> None:
         if not handler.finished:  # shutdown, lost lease or a crash
