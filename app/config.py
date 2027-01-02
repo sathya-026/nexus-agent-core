@@ -42,6 +42,11 @@ class Setting(BaseSettings):
     chunk_overlap: int = 80  # tokens
     rag_top_k: int = 4  # chunks retrieved per query
 
+    # Conversation history sent to the model (estimated tokens). What is stored is not cut.
+    history_max_tokens: int = 12_000  # past this, the oldest turns are left out ...
+    history_keep_tokens: int = 8_000  # ... until this much is left
+    tool_result_max_tokens: int = 2_000  # longer tool results are shortened
+
     # Background jobs
     run_worker: bool = True
     worker_concurrency: int = 2  # jobs processed at once per process

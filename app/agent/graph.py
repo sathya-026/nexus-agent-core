@@ -15,10 +15,12 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.runtime import Runtime
 
 from app.agent.context import TenantContext, to_context_string
+from app.agent.history import model_view
 from app.agent.query_router.router import route as semantic_router
 from app.agent.query_router.types import RouteResult
 from app.ai.prompts import build_system_prompt
 from app.common.constants import AnalyticEvent
+from app.config import settings
 from app.db.analytics import log_event
 
 from app.core.observability import event_add, event_set
@@ -81,9 +83,17 @@ async def agent_node(state: ChatState, runtime: Runtime[TenantContext]) -> dict[
     ctx = runtime.context
     # rag_context="" — RAG is a tool call now, nothing to pre-inject.
     system = SystemMessage(content=build_system_prompt(ctx.agent.system_prompt, rag_context=""))
+    history = model_view(
+        state["messages"],
+        max_tokens=settings.history_max_tokens,
+        keep_tokens=settings.history_keep_tokens,
+        tool_result_tokens=settings.tool_result_max_tokens,
+    )
+    if len(history) < len(state["messages"]):
+        event_set(history_messages_left_out=len(state["messages"]) - len(history))
     t0 = time.monotonic()
     try:
-        response = await ctx.model.ainvoke([system, *state["messages"]])
+        response = await ctx.model.ainvoke([system, *history])
     finally:
         event_add("llm_calls")
         event_add("llm_ms", int((time.monotonic() - t0) * 1000))

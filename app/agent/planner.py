@@ -94,6 +94,10 @@ class TurnInProgress(Exception):
     """The conversation's previous turn has not finished."""
 
 
+def _thread_id(job: Job) -> str:
+    return f"{job.org_id}:conv:{job.input['conversation_id']}"
+
+
 class ChatTurn:
     """Job handler for chat_turn. With a `stream` queue it is the live request."""
 
@@ -161,6 +165,19 @@ class ChatTurn:
             self._stream.put_nowait(
                 ("done", None) if succeeded else ("error", self.failure or _INTERRUPTED)
             )
+            self._stream.put_nowait((None, None))  # don't hold the response open below
+        if succeeded:
+            await self._prune(job)
+
+    async def _prune(self, job: Job) -> None:
+        """
+        Keep only the conversation's latest checkpoint: resume, stop and edit all
+        work from it. A failure only leaves old rows for the next turn to remove.
+        """
+        try:
+            await self._checkpointer.aprune([_thread_id(job)])
+        except Exception:
+            logger.warning("checkpoint pruning failed", exc_info=True)
 
     # ── The turn ─────────────────────────────────────────────────────────────
 
@@ -465,7 +482,7 @@ class ChatTurn:
                 ),
             )
             config: RunnableConfig = {
-                "configurable": {"thread_id": f"{job.org_id}:conv:{conversation_id}"},
+                "configurable": {"thread_id": _thread_id(job)},
                 "recursion_limit": 2 * MAX_ITERATIONS + 2,
             }
             # "sync" saves each step before the next one starts, at the cost of a wait
@@ -535,9 +552,7 @@ class ChatTurn:
         if graph is None:
             graph = build_chat_graph(_BUILT_IN, self._checkpointer)
             config = {
-                "configurable": {
-                    "thread_id": f"{job.org_id}:conv:{job.input['conversation_id']}"
-                }
+                "configurable": {"thread_id": _thread_id(job)}
             }
         messages = (await graph.aget_state(config)).values.get("messages", [])
         calls = getattr(messages[-1], "tool_calls", None) if messages else None
