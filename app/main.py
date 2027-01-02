@@ -57,6 +57,7 @@ async def lifespan(app: FastAPI):
             "chat_turn": ChatTurn(_ASYNC_SESSIONMAKER, app.state.redis, checkpointer),  # resumes
         },
         concurrency=settings.worker_concurrency,
+        reserved={"chat_turn": settings.chat_recovery_concurrency},  # a visitor is waiting
     )
     app.state.worker = worker  # live chat turns run through it even when polling is off
     if settings.run_worker:

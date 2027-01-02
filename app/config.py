@@ -45,6 +45,7 @@ class Setting(BaseSettings):
     # Background jobs
     run_worker: bool = True
     worker_concurrency: int = 2  # jobs processed at once per process
+    chat_recovery_concurrency: int = 2  # interrupted chat turns, on top of the above
 
     # Internal service auth
     nestjs_url: str = "http://localhost:3001"

@@ -31,6 +31,7 @@ class Worker:
         handlers: dict[str, JobHandler],
         *,
         concurrency: int = 2,
+        reserved: dict[str, int] | None = None,
         poll_s: float = 2.0,
         lease_s: int = 30,
         timeout_s: int = 900,
@@ -40,13 +41,17 @@ class Worker:
         self.id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self._sessions = sessions
         self._handlers = handlers
-        self._concurrency = concurrency
+        # Job types with slots of their own never wait behind other work. The rest share.
+        reserved = reserved or {}
+        shared = [t for t in handlers if t not in reserved]
+        self._lanes: list[tuple[list[str], int, set[asyncio.Task]]] = [
+            ([job_type], slots, set()) for job_type, slots in reserved.items()
+        ] + [(shared, concurrency, set())]
         self._poll_s = poll_s
         self.lease_s = lease_s
         self._timeout_s = timeout_s
         self._backoff_s = backoff_s
         self._grace_s = shutdown_grace_s
-        self._running: set[asyncio.Task] = set()  # claimed from the queue
         self._inline: set[asyncio.Task] = set()  # submitted by this process (live chat)
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -54,7 +59,10 @@ class Worker:
 
     def start(self) -> None:
         self._loop = asyncio.create_task(self._run())
-        logger.info("job worker started", extra={"worker_id": self.id, "concurrency": self._concurrency})
+        logger.info("job worker started", extra={
+            "worker_id": self.id,
+            "lanes": {",".join(types): slots for types, slots, _ in self._lanes},
+        })
 
     def submit(self, job: Job, handler: JobHandler) -> asyncio.Task:
         """
@@ -72,7 +80,7 @@ class Worker:
         self._wake.set()
         if self._loop:
             await self._loop
-        running = self._running | self._inline
+        running = self._inline.union(*(tasks for _, _, tasks in self._lanes))
         if running:
             _, pending = await asyncio.wait(running, timeout=self._grace_s)
             for task in pending:
@@ -100,17 +108,19 @@ class Worker:
                 pass
 
     async def _fill(self) -> None:
-        while len(self._running) < self._concurrency and not self._stop.is_set():
-            async with self._sessions() as db:
-                job = await queue.claim(db, self.id, list(self._handlers), self.lease_s)
-            if job is None:
-                return
-            task = asyncio.create_task(self._execute(job, self._handlers[job.type]))
-            self._running.add(task)
-            task.add_done_callback(self._done)
+        for types, slots, running in self._lanes:
+            while types and len(running) < slots and not self._stop.is_set():
+                async with self._sessions() as db:
+                    job = await queue.claim(db, self.id, types, self.lease_s)
+                if job is None:
+                    break
+                task = asyncio.create_task(self._execute(job, self._handlers[job.type]))
+                running.add(task)
+                task.add_done_callback(self._done)
 
     def _done(self, task: asyncio.Task) -> None:
-        self._running.discard(task)
+        for _, _, running in self._lanes:
+            running.discard(task)
         self._wake.set()  # a slot is free
         self._log_crash(task)
 
